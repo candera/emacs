@@ -7313,12 +7313,21 @@ settling and interrupting will leave it half-restored."
   (let ((started 'aborted))
     (unwind-protect
         (setq started (candera/claude-code-ide-restore-sessions dir))
-      (message "Desktop restore complete -- %s"
-               (cond
-                ((eq started 'aborted) "claude-code-ide sessions did not finish restoring")
-                ((or (null started) (zerop started)) "no claude-code-ide sessions to restore")
-                (t (format "%d claude-code-ide session%s restored"
-                           started (if (= started 1) "" "s"))))))))
+      ;; agent-shell sessions were already started by `desktop-read' (see
+      ;; `candera/agent-shell-desktop-restore-buffer'); only the count is
+      ;; left to report.
+      (let ((agent-shells (prog1 candera/agent-shell--desktop-restored
+                            (setq candera/agent-shell--desktop-restored 0))))
+        (message "Desktop restore complete -- %s; %s"
+                 (cond
+                  ((eq started 'aborted) "claude-code-ide sessions did not finish restoring")
+                  ((or (null started) (zerop started)) "no claude-code-ide sessions to restore")
+                  (t (format "%d claude-code-ide session%s restored"
+                             started (if (= started 1) "" "s"))))
+                 (if (zerop agent-shells)
+                     "no agent-shell sessions to restore"
+                   (format "%d agent-shell session%s restored"
+                           agent-shells (if (= agent-shells 1) "" "s"))))))))
 
 (defun candera/org-agenda-desktop-save-buffer (_desktop-dirname)
   "Return this org agenda buffer's desktop data: the command that rebuilds it."
@@ -7353,6 +7362,75 @@ what puts this one back in its window."
 (add-hook 'org-agenda-mode-hook
           (lambda ()
             (setq-local desktop-save-buffer #'candera/org-agenda-desktop-save-buffer)))
+
+;; agent-shell sessions ride on desktop.el's own per-buffer handlers
+;; instead of the separate sidecar file claude-code-ide uses.  Buffers
+;; are created before `desktop-restore-frameset' runs, so each shell
+;; comes back in the very window it was saved in -- no frame-name
+;; bookkeeping needed.
+
+(defvar candera/agent-shell--desktop-restored 0
+  "Count of agent-shell sessions started by the desktop restore in flight.
+Read and reset by `candera/desktop--finish-restore', which reports it.")
+
+(defun candera/agent-shell-desktop-save-buffer (_desktop-dirname)
+  "Return this agent-shell buffer's desktop data, or nil to save nothing useful.
+A plist of the agent's identifier, working directory and ACP session id.
+Config alists hold functions, which don't survive `prin1', so the
+identifier is saved and resolved again on restore.  Nil when no session
+has been established yet (nothing to resume); the restore handler then
+declines the buffer."
+  (when-let* ((session-id (agent-shell-session-id))
+              (agent (map-nested-elt agent-shell--state '(:agent-config :identifier))))
+    (list :agent agent
+          :dir default-directory
+          :session-id session-id)))
+
+(defun candera/agent-shell-desktop-restore-buffer (_file-name buffer-name misc)
+  "Resume the agent-shell session recorded in MISC as buffer BUFFER-NAME.
+MISC is the plist from `candera/agent-shell-desktop-save-buffer'.
+Returns the shell buffer, or nil when it can't be restored (which
+desktop.el counts as a failed buffer and drops from the frameset).
+
+If a live shell already holds the session, that buffer is returned
+instead of a second one: two clients driving one session would trample
+each other.  Starting is asynchronous (the ACP process connects and
+loads the session in the background), so this does not block
+`desktop-read'.  `agent-shell-session-strategy' is forced to `new' --
+as `agent-shell-restart' does when given a session id -- so nothing
+prompts for a session to load."
+  (let ((agent (plist-get misc :agent))
+        (dir (plist-get misc :dir))
+        (session-id (plist-get misc :session-id)))
+    (when (and agent dir session-id)
+      (require 'agent-shell)
+      (let ((config (agent-shell--resolve-config-designator agent)))
+        (cond
+         ((null config)
+          (message "agent-shell: no config for agent %S, skipping %s" agent buffer-name)
+          nil)
+         ((not (file-directory-p dir))
+          (message "agent-shell: directory %s is gone, skipping %s" dir buffer-name)
+          nil)
+         ((seq-find (lambda (buffer)
+                      (equal session-id (agent-shell-session-id :shell-buffer buffer)))
+                    (agent-shell-buffers)))
+         (t
+          (let ((buffer (save-window-excursion
+                          (agent-shell--start :config config
+                                              :session-strategy 'new
+                                              :session-id session-id
+                                              :new-session t
+                                              :no-focus t
+                                              :cwd dir))))
+            (shell-maker-set-buffer-name buffer buffer-name)
+            (setq candera/agent-shell--desktop-restored
+                  (1+ candera/agent-shell--desktop-restored))
+            buffer)))))))
+
+(add-hook 'agent-shell-mode-hook
+          (lambda ()
+            (setq-local desktop-save-buffer #'candera/agent-shell-desktop-save-buffer)))
 
 (defun candera/desktop-save-window-config ()
   "Save frame/window configuration to desktop."
@@ -7490,6 +7568,8 @@ autosaved over the one from before the crash.  Does not change where
   (push '(name . nil) frameset-filter-alist)
   (add-to-list 'desktop-buffer-mode-handlers
                '(org-agenda-mode . candera/org-agenda-desktop-restore-buffer))
+  (add-to-list 'desktop-buffer-mode-handlers
+               '(agent-shell-mode . candera/agent-shell-desktop-restore-buffer))
   :bind
   (("C-c w s" . candera/desktop-save-window-config)
    ("C-c w r" . candera/desktop-restore-window-config)
