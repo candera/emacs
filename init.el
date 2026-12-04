@@ -4,6 +4,17 @@
 ;; fraction of its time in GC, which shows up as stalls in the shells.
 (setq gc-cons-threshold (* 100 1024 1024)) ; 100 MB
 
+;; Loading an Elisp file whose first line has no `lexical-binding'
+;; cookie makes `internal--get-default-lexical-binding' call
+;; `display-warning' with type `(files missing-lexbind-cookie ...)'
+;; (files.el).  `display-warning' then displays *Warnings* in a new
+;; window, reconfiguring the frame's window layout.  Agent tooling
+;; loads lots of tiny temp files without cookies, so the popups are
+;; constant.  Suppress the immediate display of just this warning
+;; type; it's still logged to *Warnings* for the rare case you want to
+;; look, and every other warning still pops up normally.
+(add-to-list 'warning-suppress-types '(files missing-lexbind-cookie))
+
 (defun load-file-if-exists (path)
   (if (file-exists-p path)
       (load-file path)))
