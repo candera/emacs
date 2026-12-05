@@ -6893,6 +6893,14 @@ one chosen here, as the one `claude-code-ide-toggle' restores."
         ;; agent-shell analogue of the cost in ~/.claude/statusline.sh.
         agent-shell-show-cost-indicator t)
   :config
+  ;; `agent-shell-prompt-steer' is unbound upstream. Bind it to
+  ;; s-RET (Cmd+Enter, since `ns-command-modifier' is 'super): S-RET is
+  ;; already `newline' and M-RET is `agent-shell-submit-override' (which
+  ;; already steers the prompt in this version via
+  ;; `agent-shell-busy-submit-override-function'), so super is the free,
+  ;; unambiguous "send this into the running turn" key.
+  (define-key agent-shell-mode-map (kbd "s-RET") #'agent-shell-prompt-steer)
+  (define-key agent-shell-mode-map (kbd "s-<return>") #'agent-shell-prompt-steer)
   (add-hook 'agent-shell-mode-hook
             (lambda ()
               (display-line-numbers-mode -1)
