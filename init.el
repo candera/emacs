@@ -6893,6 +6893,7 @@ one chosen here, as the one `claude-code-ide-toggle' restores."
         ;; agent-shell analogue of the cost in ~/.claude/statusline.sh.
         agent-shell-show-cost-indicator t)
   :config
+  (require 'agent-shell-openclaw-title)
   ;; `agent-shell-prompt-steer' is unbound upstream. Bind it to
   ;; s-RET (Cmd+Enter, since `ns-command-modifier' is 'super): S-RET is
   ;; already `newline' and M-RET is `agent-shell-submit-override' (which
@@ -6901,6 +6902,7 @@ one chosen here, as the one `claude-code-ide-toggle' restores."
   ;; unambiguous "send this into the running turn" key.
   (define-key agent-shell-mode-map (kbd "s-RET") #'agent-shell-prompt-steer)
   (define-key agent-shell-mode-map (kbd "s-<return>") #'agent-shell-prompt-steer)
+  (add-hook 'agent-shell-mode-hook #'candera/openclaw-title-subscribe)
   (add-hook 'agent-shell-mode-hook
             (lambda ()
               (display-line-numbers-mode -1)
@@ -7154,67 +7156,7 @@ message."
   ;; (agent:<agent>:acp-bridge:<id>), and `openclaw sessions --json' lists
   ;; the session's provider/model.  We stash the result buffer-locally and
   ;; feed it to `agent-shell--current-model-id' when ACP supplies none.
-  (defvar-local candera/agent-shell-openclaw-model nil
-    "Model (\"provider/model\") of this buffer's OpenClaw gateway session.")
-  (defun candera/agent-shell-openclaw--refresh-model (&optional buffer)
-    "Asynchronously look up the gateway model for OpenClaw shell BUFFER."
-    (let* ((buffer (or buffer (current-buffer)))
-           (session-id (with-current-buffer buffer
-                         (and (derived-mode-p 'agent-shell-mode)
-                              (eq (map-nested-elt (agent-shell--state)
-                                                  '(:agent-config :identifier))
-                                  'openclaw)
-                              (map-nested-elt (agent-shell--state)
-                                              '(:session :id))))))
-      (when session-id
-        (let ((out (generate-new-buffer " *openclaw-sessions*" t))
-              (err (generate-new-buffer " *openclaw-sessions-err*" t)))
-          (make-process
-           :name "openclaw-sessions"
-           :buffer out
-           :command '("openclaw" "sessions" "--all-agents" "--limit" "all" "--json")
-           :noquery t
-           :stderr err
-           :sentinel
-           (lambda (proc _event)
-             (when (memq (process-status proc) '(exit signal))
-               (unwind-protect
-                   (with-demoted-errors "openclaw model lookup error: %S"
-                     (when (and (zerop (process-exit-status proc))
-                                (buffer-live-p buffer))
-                       (let* ((json (with-current-buffer out
-                                      (goto-char (point-min))
-                                      ;; Skip any banner before the JSON object.
-                                      (when (search-forward "{" nil t)
-                                        (backward-char)
-                                        (json-parse-buffer :object-type 'alist
-                                                           :array-type 'list))))
-                              (row (seq-find
-                                    (lambda (r)
-                                      (string-suffix-p
-                                       (concat ":" session-id)
-                                       (or (alist-get 'key r) "")))
-                                    (alist-get 'sessions json)))
-                              (provider (alist-get 'modelProvider row))
-                              (model (alist-get 'model row)))
-                         (when model
-                           (with-current-buffer buffer
-                             (let ((new (if provider
-                                            (concat provider "/" model)
-                                          model)))
-                               (unless (equal new candera/agent-shell-openclaw-model)
-                                 (setq candera/agent-shell-openclaw-model new)
-                                 (agent-shell--update-header-and-mode-line))))))))
-                 (when (buffer-live-p out) (kill-buffer out))
-                 (when (buffer-live-p err) (kill-buffer err))))))))))
-  (advice-add
-   'agent-shell--current-model-id :around
-   (lambda (orig state)
-     (or (funcall orig state)
-         (and (eq (map-nested-elt state '(:agent-config :identifier)) 'openclaw)
-              candera/agent-shell-openclaw-model))))
-  (defun candera/agent-shell-openclaw--on-event (_event)
-    (candera/agent-shell-openclaw--refresh-model (current-buffer)))
+  (require 'agent-shell-openclaw-refresh)
   ;; Subscribe each new agent-shell buffer to the events we care about.
   (add-hook 'agent-shell-mode-hook
             (lambda ()
@@ -7225,13 +7167,7 @@ message."
               (agent-shell-subscribe-to
                :shell-buffer (current-buffer)
                :event 'permission-request
-               :on-event #'candera/agent-shell--on-permission-request)
-              ;; OpenClaw's bridge doesn't report its model; look it up.
-              (dolist (event '(init-finished turn-complete))
-                (agent-shell-subscribe-to
-                 :shell-buffer (current-buffer)
-                 :event event
-                 :on-event #'candera/agent-shell-openclaw--on-event)))))
+               :on-event #'candera/agent-shell--on-permission-request))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;
@@ -7784,3 +7720,8 @@ autosaved over the one from before the crash.  Does not change where
 
 ;; (if (functionp 'custom-set-variables-local)
 ;;     (custom-set-variables-local))
+
+;; OpenClaw remote client: drives a gateway on another machine over SSH/TRAMP.
+;; M-x openclaw-start-remote.  Setup notes: gondolin:~/projects/ai-setup/SETUP.md
+(with-eval-after-load (quote agent-shell)
+  (load "~/projects/emacs/candera/openclaw.el" t t))

@@ -1,0 +1,242 @@
+;;; agent-shell-openclaw-refresh.el --- Refresh OpenClaw agent-shell buffers -*- lexical-binding: t; -*-
+
+;; Manual refresh for OpenClaw sessions used from agent-shell.
+;;
+;; The OpenClaw ACP bridge streams turns started by this ACP client, but
+;; turns started elsewhere (e.g. the desktop app) are not pushed to it.
+;; `session/load' also has a transcript fallback, but only when the
+;; bridge's own ACP event ledger is incomplete.  A fresh bridge process
+;; creates a new, complete ledger for the session it loads, so a normal
+;; `agent-shell-reload' does not replay external turns.
+;;
+;; `candera/agent-shell-openclaw-refresh' works around this by loading
+;; through a synthetic ACP session id while passing the real Gateway
+;; session key in the `session/load' metadata.  The synthetic id has no
+;; ledger, so the bridge falls back to the full Gateway transcript.
+
+;;; Code:
+
+(require 'agent-shell)
+(require 'json)
+(require 'map)
+(require 'seq)
+
+(defvar-local candera/agent-shell-openclaw-model nil
+  "Model (\"provider/model\") of this buffer's OpenClaw gateway session.")
+
+(defvar-local candera/agent-shell-openclaw-session-key nil
+  "Gateway session key for this buffer's OpenClaw session.
+Preserved across transcript refreshes, whose synthetic ACP session ids
+do not appear in `openclaw sessions'.")
+
+(defconst candera/agent-shell-openclaw--refresh-prefix "candera-refresh:"
+  "Prefix for synthetic ACP session ids used by transcript refreshes.
+The rest of the id is the real Gateway session key, so the mapping
+survives an Emacs restart even though the bridge's in-memory session
+store does not.")
+
+(defvar candera/agent-shell-openclaw--refresh-handoff nil
+  "Plist describing a pending OpenClaw transcript refresh.
+Set by `candera/agent-shell-openclaw-refresh' and consumed by the next
+matching agent-shell mode hook.")
+
+(defun candera/agent-shell-openclaw--lookup-session-key (session-id)
+  "Return the Gateway session key for SESSION-ID, or nil.
+Refresh ids carry their key after
+`candera/agent-shell-openclaw--refresh-prefix'.  Ordinary ACP session
+ids are looked up with `openclaw sessions'."
+  (cond
+   ((string-prefix-p candera/agent-shell-openclaw--refresh-prefix session-id)
+    (substring session-id
+               (length candera/agent-shell-openclaw--refresh-prefix)))
+   (t
+    (with-temp-buffer
+      (when (zerop (call-process "openclaw" nil t nil
+                                 "sessions" "--all-agents"
+                                 "--limit" "all" "--json"))
+        (goto-char (point-min))
+        (when (search-forward "{" nil t)
+          (backward-char)
+          (let* ((json (json-parse-buffer :object-type 'alist
+                                          :array-type 'list))
+                 (sessions (alist-get 'sessions json))
+                 (row (seq-find
+                       (lambda (r)
+                         (string-suffix-p (concat ":" session-id)
+                                          (or (alist-get 'key r) "")))
+                       sessions)))
+            (alist-get 'key row))))))))
+
+(defun candera/agent-shell-openclaw--parse-sessions-buffer ()
+  "Parse the current buffer's `openclaw sessions --json' output.
+Returns the sessions list, or nil if the output is not valid JSON."
+  (goto-char (point-min))
+  (when (search-forward "{" nil t)
+    (backward-char)
+    (let ((json (json-parse-buffer :object-type 'alist :array-type 'list)))
+      (alist-get 'sessions json))))
+
+(defun candera/agent-shell-openclaw--apply-model (buffer session-key row)
+  "Apply ROW's model to BUFFER, recording SESSION-KEY.
+Returns non-nil when the buffer's model changed."
+  (let ((provider (alist-get 'modelProvider row))
+        (model (alist-get 'model row)))
+    (when (and model (buffer-live-p buffer))
+      (with-current-buffer buffer
+        (setq candera/agent-shell-openclaw-session-key session-key)
+        (let ((new (if provider
+                       (concat provider "/" model)
+                     model)))
+          (unless (equal new candera/agent-shell-openclaw-model)
+            (setq candera/agent-shell-openclaw-model new)
+            (agent-shell--update-header-and-mode-line)
+            t))))))
+
+(defun candera/agent-shell-openclaw--refresh-model (&optional buffer)
+  "Asynchronously look up the gateway model for OpenClaw shell BUFFER."
+  (let* ((buffer (or buffer (current-buffer)))
+         (session-key
+          (with-current-buffer buffer
+            (and (derived-mode-p 'agent-shell-mode)
+                 (eq (map-nested-elt (agent-shell--state)
+                                     '(:agent-config :identifier))
+                     'openclaw)
+                 (or candera/agent-shell-openclaw-session-key
+                     (when-let* ((session-id
+                                  (map-nested-elt (agent-shell--state)
+                                                  '(:session :id))))
+                       (candera/agent-shell-openclaw--lookup-session-key
+                        session-id)))))))
+    (when session-key
+      (let ((out (generate-new-buffer " *openclaw-sessions*" t))
+            (err (generate-new-buffer " *openclaw-sessions-err*" t)))
+        (make-process
+         :name "openclaw-sessions"
+         :buffer out
+         :command '("openclaw" "sessions" "--all-agents" "--limit" "all" "--json")
+         :noquery t
+         :stderr err
+         :sentinel
+         (lambda (proc _event)
+           (when (memq (process-status proc) '(exit signal))
+             (unwind-protect
+                 (with-demoted-errors "openclaw model lookup error: %S"
+                   (when (and (zerop (process-exit-status proc))
+                              (buffer-live-p buffer))
+                     (let* ((sessions (with-current-buffer out
+                                        (candera/agent-shell-openclaw--parse-sessions-buffer)))
+                            (row (seq-find
+                                  (lambda (r)
+                                    (equal (alist-get 'key r) session-key))
+                                  sessions)))
+                       (candera/agent-shell-openclaw--apply-model
+                        buffer session-key row))))
+               (when (buffer-live-p out) (kill-buffer out))
+               (when (buffer-live-p err) (kill-buffer err))))))))))
+
+(defun candera/agent-shell-openclaw-refresh ()
+  "Refresh this OpenClaw shell from its Gateway session transcript.
+Turns started in the OpenClaw desktop app or another client are not
+streamed to an existing ACP client.  Reload through a synthetic ACP
+session id so the bridge uses its transcript fallback and renders the
+full Gateway conversation, including those external turns.
+
+The shell's real Gateway session key is preserved buffer-locally, so
+subsequent prompts and refreshes keep using the same session."
+  (interactive)
+  (unless (derived-mode-p 'agent-shell-mode)
+    (user-error "Not in an agent-shell buffer"))
+  (unless (eq (map-nested-elt (agent-shell--state)
+                              '(:agent-config :identifier))
+              'openclaw)
+    (user-error "Not an OpenClaw agent-shell"))
+  (when (agent-shell--active-requests-p (agent-shell--state))
+    (user-error "OpenClaw is busy; wait for the current turn to finish"))
+  (let* ((session-id (map-nested-elt (agent-shell--state) '(:session :id)))
+         (session-key
+          (or candera/agent-shell-openclaw-session-key
+              (candera/agent-shell-openclaw--lookup-session-key session-id))))
+    (unless session-key
+      (user-error "Could not resolve this shell's OpenClaw session key"))
+    (setq candera/agent-shell-openclaw--refresh-handoff
+          (list :buffer-name (buffer-name)
+                :session-key session-key
+                :synthetic-id
+                (concat candera/agent-shell-openclaw--refresh-prefix
+                        session-key)
+                :verbosity agent-shell-session-restore-verbosity))
+    (agent-shell-restart
+     :session-id (plist-get candera/agent-shell-openclaw--refresh-handoff
+                            :synthetic-id))))
+
+(defun candera/agent-shell-openclaw--apply-refresh-handoff ()
+  "Apply a pending transcript refresh to the current shell, if any.
+The replacement shell must load through a synthetic ACP session id with
+the real Gateway key in `session/load' metadata; that forces the
+bridge's transcript fallback instead of its ACP-only event ledger."
+  (when-let* ((handoff candera/agent-shell-openclaw--refresh-handoff)
+              ((equal (buffer-name) (plist-get handoff :buffer-name)))
+              ((eq (map-nested-elt (agent-shell--state)
+                                   '(:agent-config :identifier))
+                   'openclaw))
+              ((equal (map-elt (agent-shell--state) :resume-session-id)
+                      (plist-get handoff :synthetic-id))))
+    (setq candera/agent-shell-openclaw--refresh-handoff nil)
+    (setq-local candera/agent-shell-openclaw-session-key
+                (plist-get handoff :session-key))
+    (let ((original-verbosity (plist-get handoff :verbosity))
+          (original-config (map-elt (agent-shell--state) :agent-config))
+          (config-copy (copy-alist
+                        (map-elt (agent-shell--state) :agent-config)))
+          (done nil)
+          (tokens nil))
+      (setf (alist-get :session-meta config-copy)
+            (list (cons 'sessionKey (plist-get handoff :session-key))
+                  (cons 'requireExistingSession t)))
+      (setq-local agent-shell-session-restore-verbosity 'full)
+      (map-put! (agent-shell--state) :agent-config config-copy)
+      (cl-labels
+          ((restore-settings (_event)
+             (unless done
+               (setq done t)
+               (when (buffer-live-p (current-buffer))
+                 (setq-local agent-shell-session-restore-verbosity
+                             original-verbosity)
+                 (map-put! (agent-shell--state)
+                           :agent-config original-config))
+               (dolist (token tokens)
+                 (ignore-errors
+                   (agent-shell-unsubscribe :subscription token))))))
+        (dolist (event '(session-restored init-finished error clean-up))
+          (push (agent-shell-subscribe-to
+                 :shell-buffer (current-buffer)
+                 :event event
+                 :on-event (lambda (event)
+                             (restore-settings event)))
+                tokens))))))
+
+(advice-add
+ 'agent-shell--current-model-id :around
+ (lambda (orig state)
+   (or (funcall orig state)
+       (and (eq (map-nested-elt state '(:agent-config :identifier)) 'openclaw)
+            candera/agent-shell-openclaw-model))))
+
+(defun candera/agent-shell-openclaw--on-event (_event)
+  "Handle an OpenClaw shell event.
+`_EVENT' is the event alist supplied by `agent-shell-subscribe-to'."
+  (candera/agent-shell-openclaw--refresh-model (current-buffer)))
+
+(add-hook 'agent-shell-mode-hook
+          #'candera/agent-shell-openclaw--apply-refresh-handoff)
+
+(add-hook 'agent-shell-mode-hook
+          (lambda ()
+            (dolist (event '(init-finished turn-complete))
+              (agent-shell-subscribe-to
+               :shell-buffer (current-buffer)
+               :event event
+               :on-event #'candera/agent-shell-openclaw--on-event))))
+
+(provide 'agent-shell-openclaw-refresh)
+;;; agent-shell-openclaw-refresh.el ends here

@@ -12,3 +12,7 @@ in ~/.emacs.d.
 1. Run /path/to/this/repo/setup
 
 That should do it!
+
+## OpenClaw agent-shell titles
+
+An unnamed OpenClaw ACP session gets a desktop title like `Emacs · making — Clamp rack` on its first non-command text prompt. Emacs uses the Gateway's title-preparation RPC, or a short excerpt from the opening line if no generated title is available. This runs asynchronously and leaves custom names, session keys, and transcripts unchanged. The `openclaw` CLI on Emacs's PATH must point at the same Gateway as agent-shell.
