@@ -44,11 +44,17 @@ matching agent-shell mode hook.")
   "Return the Gateway session key for SESSION-ID, or nil.
 Refresh ids carry their key after
 `candera/agent-shell-openclaw--refresh-prefix'.  Ordinary ACP session
-ids are looked up with `openclaw sessions'."
+ids are looked up with `openclaw sessions'.
+
+A session attached to an existing Gateway session (e.g. a desktop-app
+dashboard session) reports the full session key as its ACP session id,
+so an id starting with \"agent:\" is already the key."
   (cond
    ((string-prefix-p candera/agent-shell-openclaw--refresh-prefix session-id)
     (substring session-id
                (length candera/agent-shell-openclaw--refresh-prefix)))
+   ((string-prefix-p "agent:" session-id)
+    session-id)
    (t
     (with-temp-buffer
       (when (zerop (call-process "openclaw" nil t nil
