@@ -233,6 +233,18 @@ bridge's transcript fallback instead of its ACP-only event ledger."
 `_EVENT' is the event alist supplied by `agent-shell-subscribe-to'."
   (candera/agent-shell-openclaw--refresh-model (current-buffer)))
 
+(defun candera/agent-shell-openclaw--bind-refresh-key ()
+  "Bind Super-r in this shell if its agent is OpenClaw."
+  (when (eq (map-nested-elt (agent-shell--state) '(:agent-config :identifier))
+            'openclaw)
+    (let ((keymap (make-sparse-keymap)))
+      (set-keymap-parent keymap (current-local-map))
+      (define-key keymap (kbd "s-r") #'candera/agent-shell-openclaw-refresh)
+      (use-local-map keymap))))
+
+(add-hook 'agent-shell-mode-hook
+          #'candera/agent-shell-openclaw--bind-refresh-key)
+
 (add-hook 'agent-shell-mode-hook
           #'candera/agent-shell-openclaw--apply-refresh-handoff)
 
