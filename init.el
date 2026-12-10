@@ -1669,12 +1669,17 @@ text, by `org-yank' with ARG."
 ;;
 ;; Emacs on macOS always decodes JPEG through ImageIO (image.c prefers
 ;; the native image type), so there is no Lisp switch to use libjpeg
-;; instead. The fix here is to hand org a gain-map-free copy: when an
-;; inline-image file is a JPEG with gain-map metadata, convert it once with
-;; ImageMagick (`FILE[0]' keeps only the primary image; `-auto-orient'
-;; bakes in the EXIF rotation so nothing is lost) into a cache keyed on
-;; path, size and mtime, and preview that instead. Conversion takes about
-;; 0.2s per 12-megapixel photo on first view. Diagnosed 2026-10-23.
+;; instead. The fix here is to hand Emacs a gain-map-free copy: when
+;; `create-image' is given a JPEG file with gain-map metadata, convert it
+;; once with ImageMagick (`FILE[0]' keeps only the primary image;
+;; `-auto-orient' bakes in the EXIF rotation so nothing is lost) into a
+;; cache keyed on path, size and mtime, and load that instead. Conversion
+;; takes about 0.2s per 12-megapixel photo on first view. Diagnosed
+;; 2026-10-23. The first version advised only `org--create-inline-image',
+;; which left other callers exposed: the craigandera.org photo-label loop
+;; (tooling/photo-label.el) calls `create-image' directly and crashed
+;; Emacs on 2026-12-04 and 2026-12-10 with the same CoreGraphics stack.
+;; Advising `create-image' covers Org (which calls it) and everything else.
 
 (defvar candera/sdr-jpeg-cache-directory
   (locate-user-emacs-file "sdr-jpeg-cache/")
@@ -1717,19 +1722,24 @@ a missing image."
         (message "candera/sdr-jpeg-copy: magick failed on %s" file)))
     (if (file-exists-p out) out file)))
 
-(defun candera/org-inline-image-sdr (args)
-  "`:filter-args' advice for `org--create-inline-image'.
-Swaps a gain-map JPEG for its cached SDR copy; see `candera/sdr-jpeg-copy'."
-  (let ((file (car args)))
+(defun candera/create-image-sdr (args)
+  "`:filter-args' advice for `create-image'.
+When ARGS name a JPEG file (not image data) carrying a gain map, swap in
+its cached SDR copy; see `candera/sdr-jpeg-copy'."
+  (let ((file (car args))
+        (data-p (nth 2 args)))
     (if (and (stringp file)
+             (not data-p)
+             (string-match-p "\\.jpe?g\\'" file)
              (file-readable-p file)
              (candera/jpeg-has-gain-map-p file))
         (cons (candera/sdr-jpeg-copy file) (cdr args))
       args)))
 
 (when (and (eq window-system 'ns) (executable-find "magick"))
-  (advice-add 'org--create-inline-image :filter-args
-              #'candera/org-inline-image-sdr))
+  ;; The org-only advice this replaced; harmless if absent.
+  (advice-remove 'org--create-inline-image #'candera/org-inline-image-sdr)
+  (advice-add 'create-image :filter-args #'candera/create-image-sdr))
 
 (add-hook 'dired-mode-hook
           (lambda ()
