@@ -40,15 +40,76 @@ store does not.")
 Set by `candera/agent-shell-openclaw-refresh' and consumed by the next
 matching agent-shell mode hook.")
 
+(defun candera/agent-shell-openclaw--describe-key (session-id)
+  "Return the `sessions.describe' key argument for ACP SESSION-ID."
+  (if (string-prefix-p "agent:" session-id)
+      session-id
+    (concat "acp-bridge:" session-id)))
+
+(defun candera/agent-shell-openclaw--describe-args (session-id)
+  "Return the `openclaw' argv that describes the session for SESSION-ID.
+Unlike `openclaw sessions --limit all', `sessions.describe' fetches one
+row, so it stays fast (about 0.4s) however many sessions exist."
+  (list "openclaw" "gateway" "call" "sessions.describe" "--json"
+        "--timeout" "20000"
+        "--params" (json-serialize
+                    `((key . ,(candera/agent-shell-openclaw--describe-key
+                               session-id))))))
+
+(defun candera/agent-shell-openclaw--parse-describe-buffer ()
+  "Parse the current buffer's `sessions.describe' output into a session row.
+Returns the row alist, or nil if the output is not valid JSON."
+  (goto-char (point-min))
+  (when (search-forward "{" nil t)
+    (backward-char)
+    (condition-case nil
+        (alist-get 'session
+                   (json-parse-buffer :object-type 'alist :array-type 'list
+                                      :null-object nil))
+      (error nil))))
+
+(defun candera/agent-shell-openclaw--describe-async (session-id callback)
+  "Asynchronously describe the Gateway session for SESSION-ID.
+Call CALLBACK with the session row alist, or nil on failure."
+  (let ((out (generate-new-buffer " *openclaw-describe*" t))
+        (err (generate-new-buffer " *openclaw-describe-err*" t)))
+    (condition-case nil
+        (make-process
+         :name "openclaw-describe"
+         :buffer out
+         :command (candera/agent-shell-openclaw--describe-args session-id)
+         :noquery t
+         :stderr err
+         :connection-type 'pipe
+         :sentinel
+         (lambda (proc _event)
+           (when (memq (process-status proc) '(exit signal))
+             (let ((row (unwind-protect
+                            (when (and (zerop (process-exit-status proc))
+                                       (buffer-live-p out))
+                              (with-current-buffer out
+                                (candera/agent-shell-openclaw--parse-describe-buffer)))
+                          (when (buffer-live-p out) (kill-buffer out))
+                          (when (buffer-live-p err) (kill-buffer err)))))
+               (with-demoted-errors "openclaw describe callback error: %S"
+                 (funcall callback row))))))
+      (error
+       (kill-buffer out)
+       (kill-buffer err)
+       (funcall callback nil)))))
+
 (defun candera/agent-shell-openclaw--lookup-session-key (session-id)
   "Return the Gateway session key for SESSION-ID, or nil.
 Refresh ids carry their key after
-`candera/agent-shell-openclaw--refresh-prefix'.  Ordinary ACP session
-ids are looked up with `openclaw sessions'.
+`candera/agent-shell-openclaw--refresh-prefix'.  A session attached to an
+existing Gateway session (e.g. a desktop-app dashboard session) reports
+the full session key as its ACP session id, so an id starting with
+\"agent:\" is already the key.  Ordinary ACP session ids are resolved
+with one `sessions.describe' call.
 
-A session attached to an existing Gateway session (e.g. a desktop-app
-dashboard session) reports the full session key as its ACP session id,
-so an id starting with \"agent:\" is already the key."
+This blocks Emacs for the duration of the call, so use it only from
+interactive commands, never from hooks or event handlers; those should
+use `candera/agent-shell-openclaw--describe-async'."
   (cond
    ((string-prefix-p candera/agent-shell-openclaw--refresh-prefix session-id)
     (substring session-id
@@ -57,30 +118,11 @@ so an id starting with \"agent:\" is already the key."
     session-id)
    (t
     (with-temp-buffer
-      (when (zerop (call-process "openclaw" nil t nil
-                                 "sessions" "--all-agents"
-                                 "--limit" "all" "--json"))
-        (goto-char (point-min))
-        (when (search-forward "{" nil t)
-          (backward-char)
-          (let* ((json (json-parse-buffer :object-type 'alist
-                                          :array-type 'list))
-                 (sessions (alist-get 'sessions json))
-                 (row (seq-find
-                       (lambda (r)
-                         (string-suffix-p (concat ":" session-id)
-                                          (or (alist-get 'key r) "")))
-                       sessions)))
-            (alist-get 'key row))))))))
-
-(defun candera/agent-shell-openclaw--parse-sessions-buffer ()
-  "Parse the current buffer's `openclaw sessions --json' output.
-Returns the sessions list, or nil if the output is not valid JSON."
-  (goto-char (point-min))
-  (when (search-forward "{" nil t)
-    (backward-char)
-    (let ((json (json-parse-buffer :object-type 'alist :array-type 'list)))
-      (alist-get 'sessions json))))
+      (let ((argv (candera/agent-shell-openclaw--describe-args session-id)))
+        (when (zerop (apply #'call-process (car argv) nil (list t nil) nil
+                            (cdr argv)))
+          (alist-get 'key
+                     (candera/agent-shell-openclaw--parse-describe-buffer))))))))
 
 (defun candera/agent-shell-openclaw--apply-model (buffer session-key row)
   "Apply ROW's model to BUFFER, recording SESSION-KEY.
@@ -99,46 +141,30 @@ Returns non-nil when the buffer's model changed."
             t))))))
 
 (defun candera/agent-shell-openclaw--refresh-model (&optional buffer)
-  "Asynchronously look up the gateway model for OpenClaw shell BUFFER."
+  "Asynchronously look up the gateway model for OpenClaw shell BUFFER.
+Never blocks Emacs: the session is resolved with a single async
+`sessions.describe' call, whether or not its key is already known."
   (let* ((buffer (or buffer (current-buffer)))
-         (session-key
+         (session-id
           (with-current-buffer buffer
             (and (derived-mode-p 'agent-shell-mode)
                  (eq (map-nested-elt (agent-shell--state)
                                      '(:agent-config :identifier))
                      'openclaw)
                  (or candera/agent-shell-openclaw-session-key
-                     (when-let* ((session-id
-                                  (map-nested-elt (agent-shell--state)
-                                                  '(:session :id))))
-                       (candera/agent-shell-openclaw--lookup-session-key
-                        session-id)))))))
-    (when session-key
-      (let ((out (generate-new-buffer " *openclaw-sessions*" t))
-            (err (generate-new-buffer " *openclaw-sessions-err*" t)))
-        (make-process
-         :name "openclaw-sessions"
-         :buffer out
-         :command '("openclaw" "sessions" "--all-agents" "--limit" "all" "--json")
-         :noquery t
-         :stderr err
-         :sentinel
-         (lambda (proc _event)
-           (when (memq (process-status proc) '(exit signal))
-             (unwind-protect
-                 (with-demoted-errors "openclaw model lookup error: %S"
-                   (when (and (zerop (process-exit-status proc))
-                              (buffer-live-p buffer))
-                     (let* ((sessions (with-current-buffer out
-                                        (candera/agent-shell-openclaw--parse-sessions-buffer)))
-                            (row (seq-find
-                                  (lambda (r)
-                                    (equal (alist-get 'key r) session-key))
-                                  sessions)))
-                       (candera/agent-shell-openclaw--apply-model
-                        buffer session-key row))))
-               (when (buffer-live-p out) (kill-buffer out))
-               (when (buffer-live-p err) (kill-buffer err))))))))))
+                     (map-nested-elt (agent-shell--state)
+                                     '(:session :id)))))))
+    (when (stringp session-id)
+      (candera/agent-shell-openclaw--describe-async
+       (if (string-prefix-p candera/agent-shell-openclaw--refresh-prefix
+                            session-id)
+           (substring session-id
+                      (length candera/agent-shell-openclaw--refresh-prefix))
+         session-id)
+       (lambda (row)
+         (when-let* ((key (alist-get 'key row))
+                     ((buffer-live-p buffer)))
+           (candera/agent-shell-openclaw--apply-model buffer key row)))))))
 
 (defun candera/agent-shell-openclaw-refresh ()
   "Refresh this OpenClaw shell from its Gateway session transcript.
