@@ -6904,6 +6904,7 @@ one chosen here, as the one `claude-code-ide-toggle' restores."
         agent-shell-show-cost-indicator t)
   :config
   (require 'agent-shell-openclaw-title)
+  (require 'agent-shell-planning-skill)
   ;; `agent-shell-prompt-steer' is unbound upstream. Bind it to
   ;; s-RET (Cmd+Enter, since `ns-command-modifier' is 'super): S-RET is
   ;; already `newline' and M-RET is `agent-shell-submit-override' (which
