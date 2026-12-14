@@ -13,6 +13,14 @@
 ;; through a synthetic ACP session id while passing the real Gateway
 ;; session key in the `session/load' metadata.  The synthetic id has no
 ;; ledger, so the bridge falls back to the full Gateway transcript.
+;;
+;; Runs that nobody on this client started -- a background task finishing
+;; and waking the agent, a cron job, a message from the desktop app --
+;; are never pushed to the bridge either, so an idle shell would stay
+;; stale until you pressed Super-r.  To fix that, each OpenClaw shell
+;; polls its Gateway session while idle (see
+;; `candera/agent-shell-openclaw--poll') and refreshes itself once the
+;; transcript has grown and no run is active any more.
 
 ;;; Code:
 
@@ -247,6 +255,150 @@ bridge's transcript fallback instead of its ACP-only event ledger."
                              (restore-settings event)))
                 tokens))))))
 
+;;;; Idle polling for runs the bridge does not stream
+
+(defcustom candera/agent-shell-openclaw-auto-refresh t
+  "Non-nil means idle OpenClaw shells refresh when their session changes.
+The Gateway transcript is polled while the shell is idle; if it grew
+(for instance because a background task finished and the agent
+responded) and no run is active, the shell is refreshed as if by
+`candera/agent-shell-openclaw-refresh'.  A refresh replaces the buffer,
+so it is postponed while there is unsent text at the prompt."
+  :type 'boolean
+  :group 'agent-shell)
+
+(defcustom candera/agent-shell-openclaw-poll-interval 10
+  "Seconds between Gateway polls of an idle OpenClaw shell."
+  :type 'number
+  :group 'agent-shell)
+
+(defvar-local candera/agent-shell-openclaw--poll-timer nil
+  "Timer polling this shell's Gateway session for outside activity.")
+
+(defvar-local candera/agent-shell-openclaw--poll-pending nil
+  "Non-nil while a poll of this shell's Gateway session is in flight.")
+
+(defvar-local candera/agent-shell-openclaw--message-baseline nil
+  "Gateway transcript message count this shell has already displayed.
+Nil means unknown; the next poll records it without refreshing.")
+
+(defun candera/agent-shell-openclaw--rpc-async (method params callback)
+  "Call Gateway METHOD with PARAMS asynchronously.
+CALLBACK receives the parsed JSON alist (JSON false and null are nil), or
+nil on failure.  Never blocks Emacs."
+  (let ((out (generate-new-buffer " *openclaw-rpc*" t))
+        (err (generate-new-buffer " *openclaw-rpc-err*" t)))
+    (condition-case nil
+        (make-process
+         :name "openclaw-rpc"
+         :buffer out
+         :command (list "openclaw" "gateway" "call" method "--json"
+                        "--timeout" "20000"
+                        "--params" (json-serialize params))
+         :noquery t
+         :stderr err
+         :connection-type 'pipe
+         :coding 'utf-8-unix
+         :sentinel
+         (lambda (proc _event)
+           (when (memq (process-status proc) '(exit signal))
+             (let ((result
+                    (unwind-protect
+                        (when (and (zerop (process-exit-status proc))
+                                   (buffer-live-p out))
+                          (with-current-buffer out
+                            (goto-char (point-min))
+                            (when (search-forward "{" nil t)
+                              (backward-char)
+                              (condition-case nil
+                                  (json-parse-buffer :object-type 'alist
+                                                     :array-type 'list
+                                                     :null-object nil
+                                                     :false-object nil)
+                                (error nil)))))
+                      (when (buffer-live-p out) (kill-buffer out))
+                      (when (buffer-live-p err) (kill-buffer err)))))
+               (with-demoted-errors "openclaw rpc callback error: %S"
+                 (funcall callback result))))))
+      (error
+       (kill-buffer out)
+       (kill-buffer err)
+       (funcall callback nil)))))
+
+(defun candera/agent-shell-openclaw--poll-handle (total active)
+  "Act on a poll result in the current shell buffer.
+TOTAL is the Gateway transcript's message count and ACTIVE is non-nil
+while a run is in progress.  Refresh once the transcript has grown and
+the run that grew it is over."
+  (cond
+   ;; The user started a turn while the poll was in flight; that turn
+   ;; is streamed, and `turn-complete' will re-baseline.
+   ((agent-shell--active-requests-p (agent-shell--state)) nil)
+   ((null candera/agent-shell-openclaw--message-baseline)
+    (setq candera/agent-shell-openclaw--message-baseline total))
+   ;; Wait for the run to end so we refresh once, with the whole answer.
+   (active nil)
+   ((= total candera/agent-shell-openclaw--message-baseline) nil)
+   ;; Refreshing replaces the buffer and would lose a half-typed prompt.
+   ;; Leave the baseline alone so the next poll tries again.
+   ((agent-shell--input) nil)
+   (t
+    (setq candera/agent-shell-openclaw--message-baseline total)
+    (message "OpenClaw: session has new activity; refreshing %s" (buffer-name))
+    (condition-case err
+        (candera/agent-shell-openclaw-refresh)
+      (user-error (message "OpenClaw auto-refresh skipped: %s"
+                           (error-message-string err)))))))
+
+(defun candera/agent-shell-openclaw--poll (buffer)
+  "Poll BUFFER's Gateway session for activity this client did not stream."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and candera/agent-shell-openclaw-auto-refresh
+                 (derived-mode-p 'agent-shell-mode)
+                 candera/agent-shell-openclaw-session-key
+                 (not candera/agent-shell-openclaw--poll-pending)
+                 (not candera/agent-shell-openclaw--refresh-handoff)
+                 (not (agent-shell--active-requests-p (agent-shell--state))))
+        (setq candera/agent-shell-openclaw--poll-pending t)
+        (candera/agent-shell-openclaw--rpc-async
+         "chat.history"
+         `((sessionKey . ,candera/agent-shell-openclaw-session-key)
+           (limit . 1))
+         (lambda (result)
+           (when (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (setq candera/agent-shell-openclaw--poll-pending nil)
+               (let ((total (alist-get 'totalMessages result))
+                     (active (alist-get 'hasActiveRun
+                                        (alist-get 'sessionInfo result))))
+                 (when (integerp total)
+                   (candera/agent-shell-openclaw--poll-handle
+                    total active)))))))))))
+
+(defun candera/agent-shell-openclaw--start-polling ()
+  "Start (or restart) idle polling for the current OpenClaw shell."
+  (when (timerp candera/agent-shell-openclaw--poll-timer)
+    (cancel-timer candera/agent-shell-openclaw--poll-timer))
+  (setq candera/agent-shell-openclaw--message-baseline nil
+        candera/agent-shell-openclaw--poll-pending nil)
+  (let* ((buffer (current-buffer))
+         (interval (max 2 candera/agent-shell-openclaw-poll-interval))
+         timer)
+    (setq timer
+          (run-with-timer
+           interval interval
+           (lambda ()
+             (if (buffer-live-p buffer)
+                 (candera/agent-shell-openclaw--poll buffer)
+               (cancel-timer timer)))))
+    (setq candera/agent-shell-openclaw--poll-timer timer)
+    (add-hook 'kill-buffer-hook
+              (lambda ()
+                (when (timerp candera/agent-shell-openclaw--poll-timer)
+                  (cancel-timer candera/agent-shell-openclaw--poll-timer)))
+              nil t)))
+
 (advice-add
  'agent-shell--current-model-id :around
  (lambda (orig state)
@@ -256,8 +408,13 @@ bridge's transcript fallback instead of its ACP-only event ledger."
 
 (defun candera/agent-shell-openclaw--on-event (_event)
   "Handle an OpenClaw shell event.
-`_EVENT' is the event alist supplied by `agent-shell-subscribe-to'."
-  (candera/agent-shell-openclaw--refresh-model (current-buffer)))
+`_EVENT' is the event alist supplied by `agent-shell-subscribe-to'.
+Besides refreshing the model, forget the polling baseline: a finished
+turn adds messages this shell has just streamed, so only growth after
+this point is news."
+  (setq candera/agent-shell-openclaw--message-baseline nil)
+  (candera/agent-shell-openclaw--refresh-model (current-buffer))
+  (candera/agent-shell-openclaw--poll (current-buffer)))
 
 (defun candera/agent-shell-openclaw--bind-refresh-key ()
   "Bind Super-r in this shell if its agent is OpenClaw."
@@ -273,6 +430,13 @@ bridge's transcript fallback instead of its ACP-only event ledger."
 
 (add-hook 'agent-shell-mode-hook
           #'candera/agent-shell-openclaw--apply-refresh-handoff)
+
+(add-hook 'agent-shell-mode-hook
+          (lambda ()
+            (when (eq (map-nested-elt (agent-shell--state)
+                                      '(:agent-config :identifier))
+                      'openclaw)
+              (candera/agent-shell-openclaw--start-polling))))
 
 (add-hook 'agent-shell-mode-hook
           (lambda ()
