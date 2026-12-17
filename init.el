@@ -13,7 +13,15 @@
 ;; constant.  Suppress the immediate display of just this warning
 ;; type; it's still logged to *Warnings* for the rare case you want to
 ;; look, and every other warning still pops up normally.
-(add-to-list 'warning-suppress-types '(files missing-lexbind-cookie))
+;;
+;; This must run on `after-init-hook': ~/.emacs.d/init.el loads this
+;; file first and then runs `custom-set-variables', which setqs
+;; `warning-suppress-types' and would clobber an entry added here
+;; directly.
+(add-hook 'after-init-hook
+          (lambda ()
+            (add-to-list 'warning-suppress-types
+                         '(files missing-lexbind-cookie))))
 
 (defun load-file-if-exists (path)
   (if (file-exists-p path)
